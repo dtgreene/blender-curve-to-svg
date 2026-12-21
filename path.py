@@ -134,6 +134,9 @@ def main():
                 case _:
                     raise ValueError('NURBS spline type is not currently supported.')
 
+    if not all_paths:
+        raise ValueError('No curves found in the selection. Convert other objects to curves first (Object > Convert > Curve).')
+
     # Scale all points to match the desired units
     for path in all_paths:
         for command in path:
