@@ -1,21 +1,12 @@
 import bpy
 from xml.etree import ElementTree
 from xml.dom import minidom
-from math import pi, inf
+from math import copysign, inf, sqrt
 from mathutils import Vector
 from enum import Enum
 
 # The amount of numbers following the decimal when writing values to the final SVG.
 precision = 4
-
-# Auto-fit scales and centers the image within the target dimensions including margins
-enable_auto_fit = True
-
-# Auto-fit settings
-target_width = 256
-target_height = 256
-x_margin = 10
-y_margin = 10
 
 # Absolute output path
 output_path = 'C:\\Users\\Dylan\\Downloads\\blender_output.svg'
@@ -110,6 +101,12 @@ class Bounds:
     max_x = -inf
     min_y = inf
     max_y = -inf
+    
+    def include(self, point):
+        self.min_x = min(point[0], self.min_x)
+        self.max_x = max(point[0], self.max_x)
+        self.min_y = min(point[1], self.min_y)
+        self.max_y = max(point[1], self.max_y)
 
 def main():
     svg = ElementTree.Element('svg')
@@ -127,21 +124,13 @@ def main():
         if obj.type != 'CURVE':
             continue
         
-        if obj.data.dimensions != '2D':
-            raise ValueError('Selected curve(s) are using the incorrect curve type.  The curve type must be set to 2D.')
-        
-        obj_scale = obj.scale.to_2d()
-        scale_diff = abs(obj_scale[0] - obj_scale[1])
-        
-        if obj.rotation_euler.z != 0 or obj.location.to_2d().length > 0 or scale_diff > 0.01:
-            raise ValueError('Selected curve(s) have un-applied transformations.  Please apply these first.')
-
+        # 2D and 3D curves both work: points are viewed from above (world XY plane) and z is dropped
         for spline in obj.data.splines:
             match spline.type:
                 case 'POLY':
-                    all_paths.append(convert_poly(spline))
+                    all_paths.append(convert_poly(spline, obj.matrix_world))
                 case 'BEZIER':
-                    all_paths.append(convert_bezier(spline))
+                    all_paths.append(convert_bezier(spline, obj.matrix_world))
                 case _:
                     raise ValueError('NURBS spline type is not currently supported.')
 
@@ -154,12 +143,19 @@ def main():
     bounds = Bounds()
     
     for path in all_paths:
+        prev_pos = None
         for command in path:
-            if command.command_type != CommandType.ClosePath:
-                bounds.min_x = min(command.pos[0], bounds.min_x)
-                bounds.max_x = max(command.pos[0], bounds.max_x)
-                bounds.min_y = min(command.pos[1], bounds.min_y)
-                bounds.max_y = max(command.pos[1], bounds.max_y)
+            if command.command_type == CommandType.ClosePath:
+                continue
+            
+            bounds.include(command.pos)
+            
+            # Curves can extend past their end points, so include their furthest points too
+            if command.command_type == CommandType.CurveTo:
+                for point in curve_extrema(prev_pos, command.control_1, command.control_2, command.pos):
+                    bounds.include(point)
+            
+            prev_pos = command.pos
 
     input_width = bounds.max_x - bounds.min_x
     input_height = bounds.max_y - bounds.min_y
@@ -179,10 +175,6 @@ def main():
                 command.scale(flip_factor)
                 command.translate(flip_offset)
     
-    # Perform auto-alignment if enabled
-    if enable_auto_fit:
-        auto_fit(all_paths, input_width, input_height)
-    
     # Accumulate path data
     for path in all_paths:
         path_data = []
@@ -194,15 +186,8 @@ def main():
         svg.append(path_element)
 
     # Determine SVG dimensions
-    svg_width = 0
-    svg_height = 0
-    
-    if enable_auto_fit:
-        svg_width = target_width
-        svg_height = target_height
-    else:
-        svg_width = round(input_width, precision)
-        svg_height = round(input_height, precision)
+    svg_width = round(input_width, precision)
+    svg_height = round(input_height, precision)
     
     svg.set('viewBox', f'0 0 {svg_width} {svg_height}')
     svg.set('width', f'{svg_width}mm')
@@ -212,33 +197,44 @@ def main():
     f.write(pretty_xml(svg))
     f.close()
 
-def auto_fit(all_paths, input_width, input_height):
-    output_width = target_width - x_margin * 2.0
-    output_height = target_height - y_margin * 2.0
+def curve_extrema(p0, p1, p2, p3):
+    """Returns the points where a cubic Bezier segment turns around on the x or y axis"""
+    points = []
     
-    # Determine the scale needed to reach the target dimensions
-    scale_factor = min(output_width / input_width, output_height / input_height)
+    for axis in (0, 1):
+        # Solve a*t^2 + b*t + c = 0, the derivative of the curve on this axis
+        a = -p0[axis] + 3.0 * p1[axis] - 3.0 * p2[axis] + p3[axis]
+        b = 2.0 * (p0[axis] - 2.0 * p1[axis] + p2[axis])
+        c = p1[axis] - p0[axis]
+        discriminant = b * b - 4.0 * a * c
+        
+        if discriminant < 0.0:
+            continue
+        
+        # This form stays accurate when a is at or near zero
+        q = -0.5 * (b + copysign(sqrt(discriminant), b))
+        roots = []
+        if a != 0.0:
+            roots.append(q / a)
+        if q != 0.0:
+            roots.append(c / q)
+        
+        for t in roots:
+            if 0.0 < t < 1.0:
+                u = 1.0 - t
+                points.append(p0 * u**3 + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + p3 * t**3)
     
-    # The dimensions already factored in 2x the margins, here we just need to move the points over by the margin values.
-    margin_offset = Vector((x_margin, y_margin))
-    # Aligns the points to the middle
-    align_offset = Vector((
-        (output_width - input_width * scale_factor) * 0.5, 
-        (output_height - input_height * scale_factor) * 0.5
-    ))
-    
-    for path in all_paths:
-        for command in path:
-            if command.command_type != CommandType.ClosePath:
-                command.scale(scale_factor)
-                command.translate(margin_offset)
-                command.translate(align_offset)
+    return points
 
-def convert_poly(spline):
+def to_world_2d(co, matrix):
+    """Applies the object's transform to a point and drops the z-axis"""
+    return (matrix @ co.to_3d()).to_2d()
+
+def convert_poly(spline, matrix):
     path = []
     
     for i, point in enumerate(spline.points):
-        pos = point.co.to_2d()
+        pos = to_world_2d(point.co, matrix)
         
         if i == 0:
             path.append(MoveTo(pos))
@@ -250,14 +246,14 @@ def convert_poly(spline):
     
     return path
 
-def convert_bezier(spline):
+def convert_bezier(spline, matrix):
     path = []
     prev_handle_2 = None
     
     for point in spline.bezier_points:
-        control_point = point.co.to_2d()
-        handle_1 = point.handle_left.to_2d()
-        handle_2 = point.handle_right.to_2d()
+        control_point = to_world_2d(point.co, matrix)
+        handle_1 = to_world_2d(point.handle_left, matrix)
+        handle_2 = to_world_2d(point.handle_right, matrix)
         
         if not path:
             path.append(MoveTo(control_point))
@@ -269,8 +265,8 @@ def convert_bezier(spline):
     if spline.use_cyclic_u:
         # Curve to the beginning point when closing
         first_point = spline.bezier_points[0]
-        first_control_point = first_point.co.to_2d()
-        first_handle_1 = first_point.handle_left.to_2d()
+        first_control_point = to_world_2d(first_point.co, matrix)
+        first_handle_1 = to_world_2d(first_point.handle_left, matrix)
         
         path.append(CurveTo(first_control_point, prev_handle_2, first_handle_1))
         path.append(ClosePath())
