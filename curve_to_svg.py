@@ -1,17 +1,21 @@
+bl_info = {
+    'name': 'Curve to SVG',
+    'author': 'Dylan Greene',
+    'version': (1, 0, 0),
+    'blender': (4, 2, 0),
+    'location': 'File > Export > Curves to SVG (.svg)',
+    'description': 'Export the selected curves to an SVG file',
+    'category': 'Import-Export',
+}
+
 import bpy
+from bpy.props import FloatProperty, IntProperty, StringProperty
+from bpy_extras.io_utils import ExportHelper
 from xml.etree import ElementTree
 from xml.dom import minidom
 from math import copysign, inf, sqrt
 from mathutils import Vector
 from enum import Enum
-
-# The amount of numbers following the decimal when writing values to the final SVG.
-precision = 4
-
-# Absolute output path
-output_path = 'C:\\Users\\Dylan\\Downloads\\blender_output.svg'
-# The amount to scale all points.  By default, values are in meters so 1000.0 would convert into millimeters.
-unit_scale = 1000.0
 
 CommandType = Enum('CommandType', ['MoveTo', 'CurveTo', 'ClosePath', 'LineTo'])
 
@@ -22,7 +26,7 @@ class BaseCommand:
     def translate(self, offset):
         pass
 
-    def to_d(self):
+    def to_d(self, precision):
         raise NotImplementedError('to_d() has not been implemented for this command.')
     
 
@@ -39,7 +43,7 @@ class MoveTo(BaseCommand):
     def translate(self, offset):
         self.pos = self.pos + offset
     
-    def to_d(self):
+    def to_d(self, precision):
         pos = self.pos.to_tuple(precision)
         
         return f'M{pos[0]},{pos[1]}'
@@ -57,7 +61,7 @@ class LineTo(BaseCommand):
     def translate(self, offset):
         self.pos = self.pos + offset
     
-    def to_d(self):
+    def to_d(self, precision):
         pos = self.pos.to_tuple(precision)
         
         return f'L{pos[0]},{pos[1]}'
@@ -84,7 +88,7 @@ class CurveTo(BaseCommand):
         self.control_1 = self.control_1 + offset
         self.control_2 = self.control_2 + offset
     
-    def to_d(self):
+    def to_d(self, precision):
         pos = self.pos.to_tuple(precision)
         control_1 = self.control_1.to_tuple(precision)
         control_2 = self.control_2.to_tuple(precision)
@@ -93,7 +97,7 @@ class CurveTo(BaseCommand):
 
 class ClosePath(BaseCommand):
     command_type = CommandType.ClosePath
-    def to_d(self):
+    def to_d(self, precision):
         return 'Z'
 
 class Bounds:
@@ -108,7 +112,8 @@ class Bounds:
         self.min_y = min(point[1], self.min_y)
         self.max_y = max(point[1], self.max_y)
 
-def main():
+def export_svg(objects, output_path, unit_scale, precision):
+    """Writes the curves in objects to an SVG file at output_path"""
     svg = ElementTree.Element('svg')
     svg.set('xmlns', "http://www.w3.org/2000/svg")
     svg.set('version', "1.1")
@@ -117,10 +122,10 @@ def main():
 
     all_paths = []
     
-    if len(bpy.context.selected_objects) == 0:
+    if len(objects) == 0:
         raise ValueError('No objects selected.')
     
-    for obj in bpy.context.selected_objects:
+    for obj in objects:
         if obj.type != 'CURVE':
             continue
         
@@ -182,7 +187,7 @@ def main():
     for path in all_paths:
         path_data = []
         for command in path:
-            path_data.append(command.to_d())
+            path_data.append(command.to_d(precision))
         
         path_element = ElementTree.Element('path')
         path_element.set('d', ' '.join(path_data))
@@ -196,9 +201,8 @@ def main():
     svg.set('width', f'{svg_width}mm')
     svg.set('height', f'{svg_height}mm')
     
-    f = open(output_path, 'w')
-    f.write(pretty_xml(svg))
-    f.close()
+    with open(output_path, 'w') as f:
+        f.write(pretty_xml(svg))
 
 def curve_extrema(p0, p1, p2, p3):
     """Returns the points where a cubic Bezier segment turns around on the x or y axis"""
@@ -285,5 +289,48 @@ def pretty_xml(elem):
     
     return reparsed.toprettyxml(indent='  ')
 
+class EXPORT_OT_curve_to_svg(bpy.types.Operator, ExportHelper):
+    """Export the selected curves to an SVG file"""
+    bl_idname = 'export_scene.curve_to_svg'
+    bl_label = 'Export Curves to SVG'
+    
+    filename_ext = '.svg'
+    filter_glob: StringProperty(default='*.svg', options={'HIDDEN'})
+    
+    unit_scale: FloatProperty(
+        name='Unit Scale',
+        description='The amount to scale all points. Points are in meters by default, so 1000 converts them to millimeters',
+        default=1000.0,
+        min=0.0001,
+    )
+    precision: IntProperty(
+        name='Precision',
+        description='The amount of numbers following the decimal when writing values to the SVG',
+        default=4,
+        min=0,
+        max=10,
+    )
+    
+    def execute(self, context):
+        try:
+            export_svg(context.selected_objects, self.filepath, self.unit_scale, self.precision)
+        except (ValueError, OSError) as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        
+        self.report({'INFO'}, f'Exported {self.filepath}')
+        return {'FINISHED'}
+
+def menu_func_export(self, context):
+    self.layout.operator(EXPORT_OT_curve_to_svg.bl_idname, text='Curves to SVG (.svg)')
+
+def register():
+    bpy.utils.register_class(EXPORT_OT_curve_to_svg)
+    bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
+
+def unregister():
+    bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)
+    bpy.utils.unregister_class(EXPORT_OT_curve_to_svg)
+
 if __name__ == '__main__':
-    main()
+    register()
